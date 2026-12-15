@@ -2402,8 +2402,7 @@ fn writeCell(
                 // at the end of that row. Clear it so the previous row
                 // doesn't keep a stale spacer_head.
                 if (self.screens.active.cursor.y > 0 and self.screens.active.cursor.x <= 1) {
-                    const head_cell = self.screens.active.cursorCellEndOfPrev();
-                    if (head_cell.wide == .spacer_head) head_cell.wide = .narrow;
+                    self.screens.active.cursorClearSpacerHeadEndOfPrev();
                 }
             },
 
@@ -2427,8 +2426,7 @@ fn writeCell(
                 // at the end of that row. Clear it so the previous row
                 // doesn't keep a stale spacer_head.
                 if (self.screens.active.cursor.y > 0 and self.screens.active.cursor.x <= 1) {
-                    const head_cell = self.screens.active.cursorCellEndOfPrev();
-                    if (head_cell.wide == .spacer_head) head_cell.wide = .narrow;
+                    self.screens.active.cursorClearSpacerHeadEndOfPrev();
                 }
             },
 
@@ -6765,6 +6763,33 @@ test "Terminal: print wide char at edge creates spacer head" {
     // rendering so only the place where the wide char was printed
     // should be marked.
     // BUT old row is dirty because cursor moved from there
+    try testing.expect(t.isDirty(.{ .screen = .{ .x = 0, .y = 0 } }));
+    try testing.expect(t.isDirty(.{ .screen = .{ .x = 0, .y = 1 } }));
+}
+
+test "Terminal: overwriting a wrapped wide char marks the row that loses its spacer head dirty" {
+    var t = try init(testing.io, testing.allocator, .{ .cols = 3, .rows = 3 });
+    defer t.deinit(testing.allocator);
+
+    // 日 fills columns 0-1; 本 does not fit in column 2, so row 0 ends in a
+    // spacer head and 本 wraps to row 1.
+    try t.print(0x65E5);
+    try t.print(0x672C);
+    {
+        const list_cell = t.screens.active.pages.getCell(.{ .screen = .{ .x = 2, .y = 0 } }).?;
+        try testing.expectEqual(Cell.Wide.spacer_head, list_cell.cell.wide);
+    }
+
+    t.clearDirty();
+    t.setCursorPos(2, 1);
+    try t.print('x');
+
+    // Row 0's spacer head is gone, so a renderer that reads cell widths
+    // (libghostty-vt's render state) must redraw row 0 too.
+    {
+        const list_cell = t.screens.active.pages.getCell(.{ .screen = .{ .x = 2, .y = 0 } }).?;
+        try testing.expectEqual(Cell.Wide.narrow, list_cell.cell.wide);
+    }
     try testing.expect(t.isDirty(.{ .screen = .{ .x = 0, .y = 0 } }));
     try testing.expect(t.isDirty(.{ .screen = .{ .x = 0, .y = 1 } }));
 }

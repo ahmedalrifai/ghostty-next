@@ -853,6 +853,20 @@ pub fn cursorCellEndOfPrev(self: *Screen) *pagepkg.Cell {
     return page_rac.cell;
 }
 
+/// Turn a spacer head at the end of the previous row into a narrow cell (the
+/// wide char that wrapped from it was overwritten) and mark that row dirty:
+/// the cell's width changed, and a render state reading widths must redraw it.
+pub fn cursorClearSpacerHeadEndOfPrev(self: *Screen) void {
+    assert(self.cursor.y > 0);
+
+    var page_pin = self.cursor.page_pin.up(1).?;
+    page_pin.x = page_pin.node.cols() - 1;
+    const page_rac = page_pin.rowAndCell();
+    if (page_rac.cell.wide != .spacer_head) return;
+    page_rac.cell.wide = .narrow;
+    page_rac.row.dirty = true;
+}
+
 /// Move the cursor right. This is a specialized function that is very fast
 /// if the caller can guarantee we have space to move right (no wrapping).
 pub fn cursorRight(self: *Screen, n: size.CellCountInt) void {
