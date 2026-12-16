@@ -1236,6 +1236,10 @@ fn swapTerminalLocked(
     // this surface's prompt clear policy.
     self.terminal.flags.prompt_redraw_waits_for_shell = old.flags.prompt_redraw_waits_for_shell;
     self.terminal.flags.resize_anchors_frame_bottom = old.flags.resize_anchors_frame_bottom;
+    // The same program still runs: what this surface saw it do after a
+    // resize holds for the restored terminal too.
+    self.terminal.flags.program_repaints_from_top = old.flags.program_repaints_from_top;
+    self.terminal.flags.program_repaint_misses = old.flags.program_repaint_misses;
 
     // The parser state belonged to the old byte stream. The snapshot's
     // continuation is the unfinished sequence of the new one; replaying it
@@ -3136,6 +3140,7 @@ const TestOwner = struct {
         self.t.flags.shell_redraws_prompt = io.terminal.flags.shell_redraws_prompt;
         self.t.flags.prompt_redraw_waits_for_shell = io.terminal.flags.prompt_redraw_waits_for_shell;
         self.t.flags.resize_anchors_frame_bottom = io.terminal.flags.resize_anchors_frame_bottom;
+        self.t.flags.program_repaints_from_top = io.terminal.flags.program_repaints_from_top;
         self.t.modes.set(.grapheme_cluster, io.terminal.modes.get(.grapheme_cluster));
         self.t.modes.set(.wraparound, io.terminal.modes.get(.wraparound));
         self.stream = self.t.vtStream();

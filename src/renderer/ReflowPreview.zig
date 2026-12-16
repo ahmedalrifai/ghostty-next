@@ -383,6 +383,9 @@ pub fn snapshot(alloc: Allocator, live: *const Terminal, need: usize) !Terminal 
     // the owner does.
     copy.flags.resize_pull_scrollback = live.flags.resize_pull_scrollback;
     copy.flags.resize_anchors_frame_bottom = live.flags.resize_anchors_frame_bottom;
+    // What the owner saw the program do after a resize: a column change
+    // keeps the rows of a frame the program repaints, as the owner does.
+    copy.flags.program_repaints_from_top = live.flags.program_repaints_from_top;
 
     // prependHistoryFrom copies whole source pages, newest first, and
     // stops at the first page over the line limit: the limit is the

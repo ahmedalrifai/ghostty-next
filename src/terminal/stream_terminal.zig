@@ -2111,6 +2111,11 @@ pub const Handler = struct {
         if (mode == .synchronized_output) {
             if (self.terminal.modes.get(mode) == enabled) return;
             self.terminal.modes.set(mode, enabled);
+            // An update begun after a grid change is the program's picture
+            // for it (`Terminal.ProgramRedraw`): a resize reads what the
+            // program painted after the one before
+            // (`program_repaints_from_top`).
+            self.terminal.programSyncUpdate(enabled);
             self.renderHold(enabled);
             return;
         }

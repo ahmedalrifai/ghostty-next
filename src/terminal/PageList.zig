@@ -1328,6 +1328,36 @@ pub const Resize = struct {
     ///     the bottom, so those rows are not pulled.
     anchor_frame_bottom: bool = false,
 
+    /// Whether a change of the column count keeps the rows of a frame the
+    /// program drew below its cursor, for a program that repaints every
+    /// visible row after a resize.
+    ///
+    /// Such a program (an inline renderer: it homes the cursor, clears each
+    /// row and paints the last rows of its picture again) lays its picture
+    /// out for the new width itself. A reflow of the rows on the screen
+    /// only gets in its way: at a narrower width each wide row (a table
+    /// border, a rule) wraps onto a second row, the active area slides down
+    /// over the longer text, and the picture's top rows become history. The
+    /// repaint then shows those rows again: every width step of a divider
+    /// drag leaves one more copy of them in scrollback, and a row the
+    /// program painted over a wrapped row stays joined to the old row below
+    /// it.
+    ///
+    /// With this set, `anchor_frame_bottom` set, text below the cursor row
+    /// and at most one blank row below that text (the picture fills the
+    /// active area), each row of the active area stays one row that ends
+    /// its line: fewer columns cut it at the new width, more columns leave
+    /// it as it is. No row of the active area becomes history and none
+    /// comes back. History reflows as always; a line that wraps from history
+    /// into the active area ends at the last history row. This requires
+    /// `cursor`.
+    ///
+    /// The caller says whether the program repaints: this drops the text
+    /// past the new width, so it is wrong for a program that redraws only a
+    /// region (an inline viewport below rows it printed once), whose other
+    /// rows must rewrap.
+    frame_repaints: bool = false,
+
     /// Rows to reflow as blank rows, because the caller is about to clear
     /// them. The main use is a shell prompt that the shell redraws after
     /// the terminal is resized.
@@ -1487,11 +1517,25 @@ fn resizeCols(
     assert(cols != self.cols);
     const cursor = opts.cursor;
 
+    // Whether the rows of the active area are a frame the program repaints
+    // (see Resize.frame_repaints): the picture below the cursor fills the
+    // active area. Its rows keep their count.
+    const frame = frame: {
+        if (!opts.frame_repaints or !opts.anchor_frame_bottom) break :frame false;
+        const c = cursor orelse break :frame false;
+        const blank = self.frameBlankRowsBelow(c) orelse break :frame false;
+        break :frame blank <= 1;
+    };
+
     // The active area is always the last `rows` rows, so a reflow that
     // changes the number of rows our text needs slides the active area
     // over the content. If we aren't allowed to pull scrollback then we
     // track the top of the active area so we can restore it afterwards.
-    const active_top: ?*Pin = if (!opts.pull_scrollback)
+    // The same holds for a frame the program repaints: the reflow keeps
+    // each of its rows but never writes the blank rows at the end of the
+    // list, so with a blank last row the active area would slide up over
+    // the last history row, and the repaint would paint over that row.
+    const active_top: ?*Pin = if (!opts.pull_scrollback or frame)
         try self.trackPin(self.getTopLeft(.active))
     else
         null;
@@ -1551,6 +1595,12 @@ fn resizeCols(
     defer if (preserved_cursor) |c| {
         if (c.untrack) self.untrackPin(c.tracked_pin);
     };
+
+    // The first row of a frame the program repaints: the top of the active
+    // area. The rows from here down keep their count. The value names the
+    // row in the pages we are about to reflow; the loop below sees that row
+    // before it rewrites it (the reflow moves the tracked pin).
+    const frame_top: ?Pin = if (frame) active_top.?.* else null;
 
     // Update our cols. We have to do this early because grow() that we
     // may call below relies on this to calculate the proper page size, but
@@ -1623,7 +1673,19 @@ fn resizeCols(
         var blank_start: ?*const Pin = if (opts.blank) |b| b.start else null;
         var blanking = false;
 
+        // The rows of a frame the program repaints keep their count (see
+        // Resize.frame_repaints).
+        var frame_start: ?Pin = frame_top;
+        var in_frame = false;
+
         while (it.next()) |row| {
+            if (frame_start) |p| {
+                if (p.node == row.node and p.y == row.y) {
+                    in_frame = true;
+                    frame_start = null;
+                }
+            }
+
             if (blank_start) |p| {
                 if (p.node == row.node and p.y == row.y) {
                     blanking = true;
@@ -1642,6 +1704,7 @@ fn resizeCols(
                 self,
                 row,
                 if (preserved_cursor) |c| c.tracked_pin else null,
+                if (in_frame) .keep else .rewrap,
             );
 
             // Once we're done reflowing a page, we're done with it, so
@@ -1695,6 +1758,8 @@ fn resizeCols(
     // instead pushed it into scrollback (the text needs more rows than
     // we have) then there is nothing to do. This subsumes the preserved
     // cursor logic below since that also only exists to avoid a pull.
+    // A frame the program repaints kept its row count, so its first row is
+    // never in scrollback: the padding gives back the blank rows at its end.
     if (active_top) |p| {
         if (self.pointFromPin(.active, p.*)) |pt| {
             for (0..pt.active.y) |_| _ = try self.grow();
@@ -1809,22 +1874,53 @@ const ReflowCursor = struct {
         };
     }
 
+    /// What reflowRow does with a row.
+    const RowMode = enum {
+        /// Rewrap it: it joins the row it continues and wraps onto as many
+        /// rows as its text needs.
+        rewrap,
+
+        /// Keep it as one row that ends its line (see
+        /// Resize.frame_repaints): it joins no other row, and the cells
+        /// past the new width are dropped.
+        keep,
+    };
+
     /// Reflow the provided row in to this cursor.
     fn reflowRow(
         self: *ReflowCursor,
         list: *PageList,
         row: Pin,
         cursor_pin: ?*Pin,
+        mode: RowMode,
     ) Allocator.Error!void {
         const src_page: *Page = row.node.page();
         const src_row = row.rowAndCell().row;
         const src_y = row.y;
         const cells = src_row.cells.ptr(src_page.memory)[0..src_page.size.cols];
+        const keep = mode == .keep;
+
+        // A kept row starts its own row: if the row before it wrapped onto
+        // it, that line ends there.
+        if (keep and self.new_rows == 0 and (self.x > 0 or self.pending_wrap)) {
+            self.new_rows = 1;
+        }
 
         // Calculate the columns in this row. First up we trim non-semantic
         // rightmost blanks.
         var cols_len = src_page.size.cols;
-        if (!src_row.wrap) {
+        if (keep) {
+            // Cut at the new width. A wide character whose second cell is
+            // past the cut goes as a whole.
+            const dst_cols = self.page.size.cols;
+            if (cols_len > dst_cols) {
+                cols_len = dst_cols;
+                if (cells[cols_len - 1].wide == .wide) cols_len -= 1;
+            }
+        }
+        // The most cells a kept row may write; a pin past them moves in.
+        const keep_len = cols_len;
+        if (!src_row.wrap or keep) {
             while (cols_len > 0) {
                 if (!cells[cols_len - 1].isEmpty()) break;
                 cols_len -= 1;
@@ -1853,6 +1949,14 @@ const ReflowCursor = struct {
 
                 // This row has pins
                 row_has_pins = true;
+
+                // A kept row clamps every pin, the cursor too: a cell past
+                // the cut must not wrap the row.
+                if (keep) {
+                    p.x = @min(p.x, keep_len -| 1);
+                    cols_len = @max(cols_len, @min(p.x + 1, keep_len));
+                    continue;
+                }
 
                 if (cursor_pin != null and p == cursor_pin.?) continue;
 
@@ -1884,8 +1988,9 @@ const ReflowCursor = struct {
         if (cols_len == 0) {
             // If this blank row was a wrap continuation somehow
             // then we won't need to write it since it should be
-            // a part of the previously written row.
-            if (!src_row.wrap_continuation) self.new_rows += 1;
+            // a part of the previously written row. A kept row is always
+            // its own row.
+            if (!src_row.wrap_continuation or keep) self.new_rows += 1;
             return;
         }
 
@@ -1921,7 +2026,8 @@ const ReflowCursor = struct {
         // that starts partway through a row findable. With a pending wrap,
         // the continuation starts the next row instead, and the loop below
         // marks that row.
-        if (!src_row.wrap_continuation or
+        if (keep or
+            !src_row.wrap_continuation or
             (!self.pending_wrap and
                 (self.x == 0 or self.page_row.semantic_prompt == .none)))
         {
@@ -2037,7 +2143,8 @@ const ReflowCursor = struct {
         }
 
         // If the source row isn't wrapped then we should scroll afterwards.
-        if (!src_row.wrap) {
+        // A kept row always ends its line.
+        if (!src_row.wrap or keep) {
             self.new_rows += 1;
         }
     }
@@ -23370,4 +23477,287 @@ test "PageList resize (no reflow) more rows keeps scrollback for a frame under t
         .x = 0,
         .y = 2,
     } }, s.pointFromPin(.active, p.*).?);
+}
+
+/// A list of `cols` columns with `history` rows above `rows` active rows,
+/// for the tests of Resize.frame_repaints. Every row is full of its own
+/// letter (A for the first row), so a narrower width must wrap or cut it.
+fn testFrameColsInit(
+    alloc: Allocator,
+    cols: size.CellCountInt,
+    rows: size.CellCountInt,
+    history: usize,
+) !PageList {
+    var s = try init(alloc, .{ .cols = cols, .rows = rows });
+    errdefer s.deinit();
+
+    if (history > 0) try s.growRows(history);
+    try std.testing.expect(s.pages.first == s.pages.last);
+    const page = s.pages.first.?.page();
+    for (0..s.totalRows()) |y| {
+        for (0..cols) |x| {
+            const rac = page.getRowAndCell(x, y);
+            rac.row.blank = false;
+            rac.cell.* = .{
+                .content_tag = .codepoint,
+                .content = .{ .codepoint = .{ .data = @intCast('A' + y) } },
+            };
+        }
+    }
+
+    return s;
+}
+
+/// The letter of the first cell of active row `y`.
+fn testFrameColsLetter(s: *const PageList, y: size.CellCountInt) u21 {
+    return s.getCell(.{ .active = .{ .x = 0, .y = y } }).?.cell.content.codepoint.data;
+}
+
+test "PageList resize reflow less cols keeps the rows of a frame under the cursor that the program repaints" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    // Rows A, B, C are history; D, E, F, G are the active area. The cursor
+    // is parked on E, with F and G below it.
+    var s = try testFrameColsInit(alloc, 6, 4, 3);
+    defer s.deinit();
+    const p = try s.trackPin(s.pin(.{ .active = .{ .x = 5, .y = 1 } }).?);
+    defer s.untrackPin(p);
+
+    try s.resize(.{
+        .cols = 4,
+        .reflow = true,
+        .cursor = .{ .x = 5, .y = 1, .pin = p },
+        .anchor_frame_bottom = true,
+        .frame_repaints = true,
+    });
+    try testing.expectEqual(@as(usize, 4), s.cols);
+    try testing.expectEqual(@as(usize, 4), s.rows);
+
+    // Each history row wrapped onto a second row; each active row is one
+    // row, cut at the new width.
+    try testing.expectEqual(@as(usize, 10), s.totalRows());
+    for ([_]u21{ 'D', 'E', 'F', 'G' }, 0..) |letter, y| {
+        try testing.expectEqual(letter, testFrameColsLetter(&s, @intCast(y)));
+        const rac = s.pin(.{ .active = .{ .y = @intCast(y) } }).?.rowAndCell();
+        try testing.expect(!rac.row.wrap);
+        try testing.expect(!rac.row.wrap_continuation);
+    }
+
+    // The cursor stays on its row, inside the new width.
+    try testing.expectEqual(point.Point{ .active = .{
+        .x = 3,
+        .y = 1,
+    } }, s.pointFromPin(.active, p.*).?);
+}
+
+test "PageList resize reflow less cols rewraps the rows of a frame under the cursor by default" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var s = try testFrameColsInit(alloc, 6, 4, 3);
+    defer s.deinit();
+    const p = try s.trackPin(s.pin(.{ .active = .{ .x = 5, .y = 1 } }).?);
+    defer s.untrackPin(p);
+
+    try s.resize(.{
+        .cols = 4,
+        .reflow = true,
+        .cursor = .{ .x = 5, .y = 1, .pin = p },
+        .anchor_frame_bottom = true,
+    });
+
+    // Every row wrapped onto a second row, so the active area holds only
+    // the frame's last two rows: D and E became history.
+    try testing.expectEqual(@as(usize, 14), s.totalRows());
+    try testing.expectEqual(@as(u21, 'F'), testFrameColsLetter(&s, 0));
+    try testing.expect(s.pin(.{ .active = .{} }).?.rowAndCell().row.wrap);
+}
+
+test "PageList resize reflow less cols rewraps a frame under the cursor that does not fill the active area" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    // Two blank rows are below the frame: it is not the whole screen, so
+    // Resize.frame_repaints does not apply.
+    var s = try testFrameColsInit(alloc, 6, 6, 0);
+    defer s.deinit();
+    {
+        const page = s.pages.first.?.page();
+        for (4..6) |y| {
+            const rac = page.getRowAndCell(0, y);
+            page.clearCells(rac.row, 0, 6);
+            rac.row.blank = true;
+        }
+    }
+    const p = try s.trackPin(s.pin(.{ .active = .{ .x = 0, .y = 1 } }).?);
+    defer s.untrackPin(p);
+
+    try s.resize(.{
+        .cols = 4,
+        .reflow = true,
+        .cursor = .{ .x = 0, .y = 1, .pin = p },
+        .anchor_frame_bottom = true,
+        .frame_repaints = true,
+    });
+
+    // The first row of the active area wraps onto its second row, which
+    // holds the same letter.
+    try testing.expect(s.pin(.{ .active = .{} }).?.rowAndCell().row.wrap);
+    try testing.expectEqual(testFrameColsLetter(&s, 0), testFrameColsLetter(&s, 1));
+}
+
+test "PageList resize reflow more cols keeps the rows of a frame under the cursor that the program repaints" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    // Active rows D, E, F, G; F wraps onto G, as an earlier reflow left it.
+    var s = try testFrameColsInit(alloc, 4, 4, 3);
+    defer s.deinit();
+    {
+        const page = s.pages.first.?.page();
+        page.getRowAndCell(0, 5).row.wrap = true;
+        page.getRowAndCell(0, 6).row.wrap_continuation = true;
+    }
+    const p = try s.trackPin(s.pin(.{ .active = .{ .x = 0, .y = 1 } }).?);
+    defer s.untrackPin(p);
+
+    try s.resize(.{
+        .cols = 8,
+        .reflow = true,
+        .cursor = .{ .x = 0, .y = 1, .pin = p },
+        .anchor_frame_bottom = true,
+        .frame_repaints = true,
+    });
+    try testing.expectEqual(@as(usize, 8), s.cols);
+
+    // F and G did not join: no history row came back.
+    try testing.expectEqual(@as(usize, 7), s.totalRows());
+    for ([_]u21{ 'D', 'E', 'F', 'G' }, 0..) |letter, y| {
+        try testing.expectEqual(letter, testFrameColsLetter(&s, @intCast(y)));
+        const rac = s.pin(.{ .active = .{ .y = @intCast(y) } }).?.rowAndCell();
+        try testing.expect(!rac.row.wrap);
+        try testing.expect(!rac.row.wrap_continuation);
+    }
+    try testing.expectEqual(point.Point{ .active = .{
+        .x = 0,
+        .y = 1,
+    } }, s.pointFromPin(.active, p.*).?);
+}
+
+test "PageList resize reflow less cols ends a history line at the first row of a frame under the cursor that the program repaints" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    // The last history row C wraps onto the first active row D.
+    var s = try testFrameColsInit(alloc, 6, 4, 3);
+    defer s.deinit();
+    {
+        const page = s.pages.first.?.page();
+        page.getRowAndCell(0, 2).row.wrap = true;
+        page.getRowAndCell(0, 3).row.wrap_continuation = true;
+    }
+    const p = try s.trackPin(s.pin(.{ .active = .{ .x = 0, .y = 1 } }).?);
+    defer s.untrackPin(p);
+
+    try s.resize(.{
+        .cols = 4,
+        .reflow = true,
+        .cursor = .{ .x = 0, .y = 1, .pin = p },
+        .anchor_frame_bottom = true,
+        .frame_repaints = true,
+    });
+
+    // D starts its own row; the history row above it ends its line.
+    try testing.expectEqual(@as(usize, 10), s.totalRows());
+    try testing.expectEqual(@as(u21, 'D'), testFrameColsLetter(&s, 0));
+    const first = s.pin(.{ .active = .{} }).?;
+    try testing.expect(!first.rowAndCell().row.wrap_continuation);
+    try testing.expect(!first.up(1).?.rowAndCell().row.wrap);
+}
+
+test "PageList resize reflow less cols drops a wide character on the cut of a frame under the cursor that the program repaints" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var s = try testFrameColsInit(alloc, 6, 4, 0);
+    defer s.deinit();
+    {
+        // A wide character in columns 3 and 4 of the first row.
+        const page = s.pages.first.?.page();
+        page.getRowAndCell(3, 0).cell.wide = .wide;
+        page.getRowAndCell(4, 0).cell.* = .{
+            .content_tag = .codepoint,
+            .content = .{ .codepoint = .{ .data = 0 } },
+            .wide = .spacer_tail,
+        };
+    }
+    const p = try s.trackPin(s.pin(.{ .active = .{ .x = 0, .y = 1 } }).?);
+    defer s.untrackPin(p);
+
+    try s.resize(.{
+        .cols = 4,
+        .reflow = true,
+        .cursor = .{ .x = 0, .y = 1, .pin = p },
+        .anchor_frame_bottom = true,
+        .frame_repaints = true,
+    });
+
+    try testing.expectEqual(@as(usize, 4), s.totalRows());
+    const cut = s.getCell(.{ .active = .{ .x = 3, .y = 0 } }).?.cell;
+    try testing.expectEqual(pagepkg.Cell.Wide.narrow, cut.wide);
+    try testing.expect(!cut.hasText());
+    try testing.expectEqual(@as(u21, 'B'), testFrameColsLetter(&s, 1));
+}
+
+test "PageList resize reflow less cols keeps a frame under the cursor with a blank last row below a history row that wraps" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    // Rows A, B, C are history; D, E, F and a blank row are the active
+    // area. The cursor is parked on D, with E and F below it.
+    var s = try testFrameColsInit(alloc, 6, 4, 3);
+    defer s.deinit();
+    {
+        const page = s.pages.first.?.page();
+        const rac = page.getRowAndCell(0, 6);
+        page.clearCells(rac.row, 0, 6);
+    }
+    const p = try s.trackPin(s.pin(.{ .active = .{ .x = 0, .y = 0 } }).?);
+    defer s.untrackPin(p);
+
+    try s.resize(.{
+        .cols = 4,
+        .reflow = true,
+        .cursor = .{ .x = 0, .y = 0, .pin = p },
+        .anchor_frame_bottom = true,
+        .frame_repaints = true,
+    });
+
+    // The last history row wrapped onto a second row. The reflow writes no
+    // blank row at the end of the list: without the blank row back at the
+    // bottom, that second row would be the first row of the active area,
+    // and the program's repaint would paint over it.
+    try testing.expectEqual(@as(usize, 10), s.totalRows());
+    for ([_]u21{ 'D', 'E', 'F' }, 0..) |letter, y| {
+        try testing.expectEqual(letter, testFrameColsLetter(&s, @intCast(y)));
+    }
+    try testing.expect(!s.getCell(.{ .active = .{ .x = 0, .y = 3 } }).?.cell.hasText());
+    try testing.expectEqual(point.Point{ .active = .{
+        .x = 0,
+        .y = 0,
+    } }, s.pointFromPin(.active, p.*).?);
+
+    // Wider: the history rows join again, and the frame stays where it is.
+    try s.resize(.{
+        .cols = 6,
+        .reflow = true,
+        .cursor = .{ .x = 0, .y = 0, .pin = p },
+        .anchor_frame_bottom = true,
+        .frame_repaints = true,
+    });
+    try testing.expectEqual(@as(usize, 7), s.totalRows());
+    for ([_]u21{ 'D', 'E', 'F' }, 0..) |letter, y| {
+        try testing.expectEqual(letter, testFrameColsLetter(&s, @intCast(y)));
+    }
 }
