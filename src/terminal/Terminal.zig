@@ -3070,11 +3070,19 @@ pub fn programDrewGrid(self: *const Terminal) bool {
 /// an update begun after the last grid change is a picture
 /// (`ProgramRedraw`). The stream handler calls this when the mode is set.
 pub fn programSyncUpdate(self: *Terminal, begin: bool) void {
+    self.program_redraw.sync_cut = 0;
     if (begin) {
         self.program_redraw.begin();
     } else {
         self.program_redraw.end(true);
     }
+}
+
+/// Synchronized output was turned off from outside the program while it was
+/// on (a resize, the reset timer): see `ProgramRedraw.sync_cut`. Call it
+/// before the mode is cleared.
+pub fn programSyncCut(self: *Terminal) void {
+    if (self.modes.get(.synchronized_output)) self.program_redraw.sync_cut = self.rows *| 2;
 }
 
 /// The end of a parsed PTY read: a picture drawn without synchronized
@@ -3123,15 +3131,27 @@ fn programIndex(self: *Terminal) void {
         self.screens.active_key == .primary and
         !self.modes.get(.synchronized_output))
     {
-        self.flags.program_repaints_from_top = false;
-        self.flags.program_repaint_misses = 0;
-        redraw.drew_top = false;
-        redraw.resized = false;
+        if (redraw.sync_cut > 0) {
+            redraw.sync_cut -= 1;
+        } else {
+            self.flags.program_repaints_from_top = false;
+            self.flags.program_repaint_misses = 0;
+            redraw.drew_top = false;
+            redraw.resized = false;
+        }
     }
     if (redraw.drew_grid) return;
     if (!redraw.open) {
         if (self.modes.get(.synchronized_output)) return;
-        redraw.* = .{ .open = true, .scroll = true, .top = y };
+        // `resized` and `sync_cut` are not the picture's: the block above
+        // ends them.
+        redraw.* = .{
+            .open = true,
+            .scroll = true,
+            .top = y,
+            .resized = redraw.resized,
+            .sync_cut = redraw.sync_cut,
+        };
     }
     if (y != self.scrolling_region.bottom) return;
     if (redraw.scroll) {
@@ -3251,12 +3271,22 @@ pub const ProgramRedraw = struct {
     /// repaint from the top row (`drew_top`): an inline renderer whose
     /// picture got taller paints the rows that must go to scrollback first.
     overflow: bool = false,
+    /// A resize or the reset timer turned synchronized output off while the
+    /// program was inside an update (`Terminal.programSyncCut`): the rest of
+    /// that update is parsed as if it were plain output. Until the program's
+    /// next change of mode 2026, a line feed that scrolls the screen is the
+    /// tail of its picture, not plain output (`Terminal.programIndex`). The
+    /// value is how many such line feeds still count as that tail (twice
+    /// the grid's rows at the cut), so a program that ended inside its
+    /// update does not leave this on.
+    sync_cut: size.CellCountInt = 0,
 
     fn begin(self: *ProgramRedraw) void {
         self.* = .{
             .drew_grid = self.drew_grid,
             .drew_top = self.drew_top,
             .resized = self.resized,
+            .sync_cut = self.sync_cut,
             .open = true,
         };
     }
@@ -5437,6 +5467,7 @@ pub fn resize(
         ) catch std.math.maxInt(u32);
     }
 
+    self.programSyncCut();
     self.modes.set(.synchronized_output, false);
 
     // If our cols/rows didn't change, skip grid work but still apply pixels.
@@ -5602,7 +5633,7 @@ pub fn resize(
     self.rows = opts.rows;
     // The screen shows the program's old picture at the new grid until the
     // program draws a whole picture for it (`ProgramRedraw`).
-    self.program_redraw = .{ .resized = true };
+    self.program_redraw = .{ .resized = true, .sync_cut = self.program_redraw.sync_cut };
 
     // With the option off, this resize cleared the prompt at once, so a
     // pending clear (from a snapshot restored onto a terminal without the
@@ -21716,4 +21747,43 @@ test "Terminal: fewer columns and more rows in one resize rewrap a frame drawn b
     try t.resize(alloc, .{ .cols = 16, .rows = 14 });
     try testing.expect(t.flags.program_repaints_from_top);
     try testing.expectEqual(rule_cells, try TestRuledFrameProgram.ruleCells(&t));
+}
+
+test "Terminal: the rest of a synchronized update that a resize cut short does not end the column rule of a frame drawn below the cursor" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{ .cols = 20, .rows = 12 });
+    defer t.deinit(alloc);
+    const program: TestRuledFrameProgram = .{ .lines = 30 };
+    try testRuledFrameAnswered(&t, program);
+    try t.resize(alloc, .{ .cols = 20, .rows = 12 });
+    try testing.expect(t.flags.program_repaints_from_top);
+
+    // The program is inside its repaint for 12 rows when the next resize
+    // arrives. The resize turns synchronized output off, so the rest of the
+    // update (more rows than the new grid has) scrolls the screen as plain
+    // output would.
+    t.modes.set(.synchronized_output, true);
+    t.programSyncUpdate(true);
+    t.setCursorPos(1, 1);
+    try t.printString("line 26\n--------------------\nline 27");
+    try t.resize(alloc, .{ .cols = 20, .rows = 8 });
+    try testing.expect(!t.modes.get(.synchronized_output));
+    try t.printString("\n--------------------\nline 28\n--------------------\nline 29\n--------------------\nline 30");
+    t.setCursorPos(t.rows, 1);
+    try t.printString("\n--------------------\nstatus a\nstatus b");
+    try testing.expect(t.flags.program_repaints_from_top);
+    // The end of that update, as a stream handler reports it.
+    t.programSyncUpdate(false);
+
+    // The program's answer to the resize, then fewer columns: the rule
+    // holds, and the rows of the screen stay on their rows.
+    try program.repaint(&t);
+    try TestRuledFrameProgram.resizeCols(&t, 16);
+    try testing.expect(t.flags.program_repaints_from_top);
+
+    // After the update's end a line feed that scrolls is plain output again.
+    try program.repaint(&t);
+    t.setCursorPos(t.rows, 1);
+    try t.printString("\noutput");
+    try testing.expect(!t.flags.program_repaints_from_top);
 }

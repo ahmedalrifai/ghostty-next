@@ -1237,9 +1237,12 @@ fn swapTerminalLocked(
     self.terminal.flags.prompt_redraw_waits_for_shell = old.flags.prompt_redraw_waits_for_shell;
     self.terminal.flags.resize_anchors_frame_bottom = old.flags.resize_anchors_frame_bottom;
     // The same program still runs: what this surface saw it do after a
-    // resize holds for the restored terminal too.
-    self.terminal.flags.program_repaints_from_top = old.flags.program_repaints_from_top;
-    self.terminal.flags.program_repaint_misses = old.flags.program_repaint_misses;
+    // resize holds for the restored terminal too, with its answer to the
+    // last one, and an answer that comes after the swap still counts.
+    const answer = old.programRepaintAnswer();
+    self.terminal.flags.program_repaints_from_top = answer.from_top;
+    self.terminal.flags.program_repaint_misses = answer.misses;
+    self.terminal.program_redraw.resized = old.program_redraw.resized;
 
     // The parser state belonged to the old byte stream. The snapshot's
     // continuation is the unfinished sequence of the new one; replaying it
@@ -1995,6 +1998,7 @@ fn sizeReportLocked(self: *Termio, td: *ThreadData, style: termio.Message.SizeRe
 pub fn resetSynchronizedOutput(self: *Termio) void {
     self.renderer_state.mutex.lockUncancelable(global.io());
     defer self.renderer_state.mutex.unlock(global.io());
+    self.terminal.programSyncCut();
     self.terminal.modes.set(.synchronized_output, false);
     self.renderer_wakeup.notify() catch {};
 }
