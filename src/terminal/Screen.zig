@@ -2367,6 +2367,11 @@ pub const Resize = struct {
     /// program drew below its cursor at the bottom of the active area.
     /// See PageList.Resize for details.
     anchor_frame_bottom: bool = false,
+
+    /// Whether the program repaints every visible row after a resize, so a
+    /// change of the column count keeps the rows of a frame drawn below the
+    /// cursor. See PageList.Resize for details.
+    frame_repaints: bool = false,
 };
 
 const resize_tw = tripwire.module(enum {
@@ -2480,6 +2485,7 @@ pub inline fn resize(
         },
         .pull_scrollback = opts.pull_scrollback,
         .anchor_frame_bottom = opts.anchor_frame_bottom,
+        .frame_repaints = opts.frame_repaints,
         .blank = if (prompt_pin) |p| .{
             .start = p,
             .extent = switch (opts.prompt_redraw) {

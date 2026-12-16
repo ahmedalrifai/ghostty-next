@@ -2109,8 +2109,18 @@ pub const Handler = struct {
         // because the screen is half-drawn at that point and the callback
         // is expected to capture it.
         if (mode == .synchronized_output) {
-            if (self.terminal.modes.get(mode) == enabled) return;
+            if (self.terminal.modes.get(mode) == enabled) {
+                // The end of an update that a resize cut short
+                // (`Terminal.ProgramRedraw.sync_cut`).
+                if (!enabled) self.terminal.programSyncUpdate(false);
+                return;
+            }
             self.terminal.modes.set(mode, enabled);
+            // An update begun after a grid change is the program's picture
+            // for it (`Terminal.ProgramRedraw`): a resize reads what the
+            // program painted after the one before
+            // (`program_repaints_from_top`).
+            self.terminal.programSyncUpdate(enabled);
             self.renderHold(enabled);
             return;
         }

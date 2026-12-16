@@ -1081,6 +1081,10 @@ pub fn vt_write(
     const wrapper = terminal_ orelse return;
     const ptr = ptr_ orelse return;
     wrapper.stream.nextSlice(ptr[0..len]);
+    // The end of a read: a picture the program drew without synchronized
+    // output is whole here if it reached the grid's edges
+    // (`Terminal.ProgramRedraw`).
+    if (len > 0) wrapper.terminal.programOutputEnd();
 }
 
 /// A boundary as a C bit flag. The C API takes and reports boundaries as a
@@ -1190,6 +1194,8 @@ pub fn vt_write_until(
 
     const stop = wrapper.stream.nextSliceUntil(input, requested) orelse {
         lib.sizedSet(out, "consumed", len);
+        // The whole input was handled: the end of a read, as in vt_write.
+        if (len > 0) wrapper.terminal.programOutputEnd();
         return .no_value;
     };
 

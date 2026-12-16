@@ -383,6 +383,13 @@ pub fn snapshot(alloc: Allocator, live: *const Terminal, need: usize) !Terminal 
     // the owner does.
     copy.flags.resize_pull_scrollback = live.flags.resize_pull_scrollback;
     copy.flags.resize_anchors_frame_bottom = live.flags.resize_anchors_frame_bottom;
+    // What the owner saw the program do after a resize, as the owner's next
+    // resize will read it (the copy has no ProgramRedraw of its own): a
+    // column change keeps the rows of a frame the program repaints, as the
+    // owner does.
+    const answer = live.programRepaintAnswer();
+    copy.flags.program_repaints_from_top = answer.from_top;
+    copy.flags.program_repaint_misses = answer.misses;
 
     // prependHistoryFrom copies whole source pages, newest first, and
     // stops at the first page over the line limit: the limit is the
@@ -516,6 +523,53 @@ test "reflow preview: a row change keeps the end of a frame drawn below the curs
         defer alloc.free(rows);
         try testing.expectEqualStrings(f.drawn, rows);
     }
+}
+
+test "reflow preview: a column change keeps the rows of a frame drawn below the cursor that the program repaints, as the owner does" {
+    const alloc = testing.allocator;
+    var live = try Terminal.init(global.io(), alloc, .{ .cols = 10, .rows = 5 });
+    defer live.deinit(alloc);
+    live.flags.resize_anchors_frame_bottom = true;
+    // A picture of six rows and the blank row its last line feed moved to.
+    // The cursor waits on e, with f and the blank row below it.
+    try live.printString("a\nb\nc\ndddddddddd\ne\nf\n");
+    live.cursorUp(2);
+
+    // The program answers a resize with a repaint of every row. The owner
+    // reads that at its next resize; the preview shows that resize first.
+    try live.resize(alloc, .{ .cols = 10, .rows = 4 });
+    live.setCursorPos(1, 1);
+    for (0..4) |_| {
+        live.eraseLine(.complete, false);
+        live.cursorDown(1);
+    }
+    live.setCursorPos(1, 1);
+    try live.printString("dddddddddd\ne\nf\n");
+    live.cursorUp(2);
+    live.programOutputEnd();
+    try testing.expect(!live.flags.program_repaints_from_top);
+
+    var mutex: std.Io.Mutex = .init;
+    var state: renderer.State = .{ .mutex = &mutex, .terminal = &live };
+    var preview: ReflowPreview = .{};
+    defer preview.deinit(alloc);
+
+    // Fewer columns cut the wide row. Without the owner's answer on the
+    // copy the row wrapped, and the frame drew "dddd\ne\nf" below its
+    // first six cells.
+    const fit: renderer.GridSize = .{ .columns = 6, .rows = 4 };
+    const drawn = testFrame(&preview, alloc, &state, fit);
+    try testing.expect(drawn != &live);
+    const rows = try testRows(alloc, drawn);
+    defer alloc.free(rows);
+    try testing.expectEqualStrings("dddddd\ne\nf", rows);
+
+    // The owner's resize gives the same rows.
+    try live.resize(alloc, .{ .cols = 6, .rows = 4 });
+    try testing.expect(live.flags.program_repaints_from_top);
+    const owner = try testRows(alloc, &live);
+    defer alloc.free(owner);
+    try testing.expectEqualStrings(rows, owner);
 }
 
 test "reflow preview: a frame whose only change is the grid copies nothing under the terminal lock" {
