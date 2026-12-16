@@ -180,7 +180,9 @@ flags: packed struct {
     /// (`program_repaint_misses`): an update the program wrote for the old
     /// grid, parsed after the change, can pass for an answer once. A shell
     /// prompt (OSC 133) and a full reset clear it at once: another program
-    /// runs next.
+    /// runs next. So does a line feed that scrolls the whole primary screen
+    /// outside a synchronized update (`programIndex`): plain output, which
+    /// no repaint replaces.
     program_repaints_from_top: bool = false,
 
     /// Grid changes in a row that the program answered with a whole picture
@@ -3104,12 +3106,29 @@ fn programDrewBottomRows(self: *Terminal) bool {
 /// pager that redraws by writing its lines up from the bottom: less after a
 /// grow); a line feed on the scrolling region's bottom row scrolls that
 /// picture up one row. Any other picture that scrolls the whole screen has
-/// more rows than the grid: it goes past it. Nothing to do once the grid is
-/// drawn.
+/// more rows than the grid (`ProgramRedraw.overflow`). Nothing more to do
+/// once the grid is drawn.
+///
+/// A line feed that scrolls the whole primary screen outside a synchronized
+/// update is plain output: the program on the screen does not only repaint
+/// its picture, so what a program did after the last grid change no longer
+/// says how the next resize is answered (`flags.program_repaints_from_top`).
 fn programIndex(self: *Terminal) void {
     const redraw = &self.program_redraw;
-    if (redraw.drew_grid) return;
     const y = self.screens.active.cursor.y;
+    if ((redraw.resized or self.flags.program_repaints_from_top) and
+        y == self.rows - 1 and
+        self.scrolling_region.top == 0 and
+        self.scrolling_region.bottom == self.rows - 1 and
+        self.screens.active_key == .primary and
+        !self.modes.get(.synchronized_output))
+    {
+        self.flags.program_repaints_from_top = false;
+        self.flags.program_repaint_misses = 0;
+        redraw.drew_top = false;
+        redraw.resized = false;
+    }
+    if (redraw.drew_grid) return;
     if (!redraw.open) {
         if (self.modes.get(.synchronized_output)) return;
         redraw.* = .{ .open = true, .scroll = true, .top = y };
@@ -3118,8 +3137,31 @@ fn programIndex(self: *Terminal) void {
     if (redraw.scroll) {
         if (redraw.top > 0) redraw.top -= 1;
     } else if (self.scrolling_region.top == 0 and y == self.rows - 1) {
-        redraw.beyond = true;
+        redraw.overflow = true;
     }
+}
+
+/// `flags.program_repaints_from_top` and `flags.program_repaint_misses` as
+/// the next grid change reads them: what the program on the primary screen
+/// did after the last grid change, if it answered it. `resize` stores the
+/// result before it reflows; a copy that shows the next resize ahead of the
+/// owner (the reflow preview) takes it too, so both reflow by one rule.
+pub fn programRepaintAnswer(self: *const Terminal) struct { from_top: bool, misses: u2 } {
+    var from_top = self.flags.program_repaints_from_top;
+    var misses = self.flags.program_repaint_misses;
+    if (self.screens.active_key == .primary) {
+        if (self.program_redraw.drew_top) {
+            from_top = true;
+            misses = 0;
+        } else if (self.program_redraw.drew_grid and from_top) {
+            misses +|= 1;
+            if (misses >= 2) {
+                from_top = false;
+                misses = 0;
+            }
+        }
+    }
+    return .{ .from_top = from_top, .misses = misses };
 }
 
 /// A print filled the cursor's cell and set the pending wrap: a cell at the
@@ -3203,6 +3245,12 @@ pub const ProgramRedraw = struct {
     /// The grid changed while the program on the screen ran (since the last
     /// shell prompt).
     resized: bool = false,
+    /// The open picture, not drawn by scrolling, fed a line on the grid's
+    /// last row: it has more rows than the grid, so it is not whole. In a
+    /// synchronized update that began on the first row it is still a
+    /// repaint from the top row (`drew_top`): an inline renderer whose
+    /// picture got taller paints the rows that must go to scrollback first.
+    overflow: bool = false,
 
     fn begin(self: *ProgramRedraw) void {
         self.* = .{
@@ -3217,8 +3265,10 @@ pub const ProgramRedraw = struct {
     /// of a synchronized update); otherwise it stays open until it is.
     fn end(self: *ProgramRedraw, closes: bool) void {
         if (!self.open) return;
-        if (self.last_row and self.last_col and !self.beyond and (!self.scroll or self.top == 0)) {
-            if (self.resized and self.first_row and !self.scroll) self.drew_top = true;
+        const edges = self.last_row and self.last_col and !self.beyond;
+        if (edges and self.resized and self.first_row and !self.scroll and
+            (closes or !self.overflow)) self.drew_top = true;
+        if (edges and !self.overflow and (!self.scroll or self.top == 0)) {
             self.drew_grid = true;
             self.open = false;
         } else if (closes) {
@@ -3580,7 +3630,8 @@ pub fn setCursorPos(self: *Terminal, row_req: usize, col_req: usize) void {
     // position past the grid is a picture for a larger grid
     // (`ProgramRedraw`).
     if (row == 1 and col == 1 and !self.modes.get(.synchronized_output) and
-        (!self.program_redraw.open or self.program_redraw.beyond or self.program_redraw.scroll))
+        (!self.program_redraw.open or self.program_redraw.beyond or
+            self.program_redraw.overflow or self.program_redraw.scroll))
     {
         self.program_redraw.begin();
     }
@@ -5431,18 +5482,15 @@ pub fn resize(
     // before this one, if it answered it (`program_repaints_from_top`).
     // `program_redraw` is reset below, after the resize.
     const on_primary = self.screens.active_key == .primary;
-    if (on_primary and self.program_redraw.drew_grid) {
-        if (self.program_redraw.drew_top) {
-            self.flags.program_repaints_from_top = true;
-            self.flags.program_repaint_misses = 0;
-        } else if (self.flags.program_repaints_from_top) {
-            self.flags.program_repaint_misses +|= 1;
-            if (self.flags.program_repaint_misses >= 2) {
-                self.flags.program_repaints_from_top = false;
-                self.flags.program_repaint_misses = 0;
-            }
-        }
-    }
+    const answer = self.programRepaintAnswer();
+    self.flags.program_repaints_from_top = answer.from_top;
+    self.flags.program_repaint_misses = answer.misses;
+
+    // Fewer columns and more rows in one resize pull rows out of scrollback
+    // before the column reflow. If the program then repaints only a region
+    // (an inline viewport that covered the whole of a short screen until
+    // now), the cut of those rows would be for good, so they rewrap.
+    const pulls_then_cuts = opts.cols < self.cols and opts.rows > self.rows;
 
     try primary.resize(.{
         .cols = opts.cols,
@@ -5452,6 +5500,7 @@ pub fn resize(
         .pull_scrollback = self.flags.resize_pull_scrollback,
         .anchor_frame_bottom = self.flags.resize_anchors_frame_bottom,
         .frame_repaints = on_primary and
+            !pulls_then_cuts and
             self.flags.resize_anchors_frame_bottom and
             self.flags.program_repaints_from_top,
     });
@@ -6425,6 +6474,10 @@ pub fn fullReset(self: *Terminal) void {
         .xt_checksum = self.default_xt_checksum,
     };
     self.prompt_redraw_pending = null;
+    // Another program runs next (`flags.program_repaints_from_top`, reset
+    // with the flags above).
+    self.program_redraw.drew_top = false;
+    self.program_redraw.resized = false;
     self.modes.reset();
     self.tabstops.reset(TABSTOP_INTERVAL);
     self.previous_char = null;
@@ -21542,5 +21595,125 @@ test "Terminal: a picture on the alternate screen does not start the column rule
     // Its picture says nothing about the program on the primary screen.
     try t.resize(alloc, .{ .cols = 16, .rows = 11 });
     try testing.expect(!t.flags.program_repaints_from_top);
+    try testing.expectEqual(rule_cells, try TestRuledFrameProgram.ruleCells(&t));
+}
+
+/// `program` (see TestRuledFrameProgram) drawn in a new terminal, with one
+/// resize answered: the next resize reads that the program repaints from
+/// the top row.
+fn testRuledFrameAnswered(t: *Terminal, program: TestRuledFrameProgram) !void {
+    const alloc = testing.allocator;
+    t.flags.resize_anchors_frame_bottom = true;
+    try program.draw(t);
+    try t.resize(alloc, .{ .cols = 20, .rows = 11 });
+    try program.repaint(t);
+    try testing.expect(t.programRepaintAnswer().from_top);
+}
+
+test "Terminal: a repaint that scrolls rows of a frame drawn below the cursor into scrollback in a synchronized update is a repaint from the top row" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{ .cols = 20, .rows = 12 });
+    defer t.deinit(alloc);
+    t.flags.resize_anchors_frame_bottom = true;
+
+    const program: TestRuledFrameProgram = .{ .lines = 30 };
+    try program.draw(&t);
+    try t.resize(alloc, .{ .cols = 20, .rows = 11 });
+
+    // The picture got two rows taller: the program paints the two rows that
+    // go to scrollback first, then the visible rows.
+    const painted = struct {
+        fn in(term: *Terminal, p: TestRuledFrameProgram, sync: bool) !void {
+            if (sync) {
+                term.modes.set(.synchronized_output, true);
+                term.programSyncUpdate(true);
+            }
+            term.setCursorPos(1, 1);
+            for (0..term.rows) |_| {
+                term.eraseLine(.complete, false);
+                term.cursorDown(1);
+            }
+            term.setCursorPos(1, 1);
+            const count = @as(usize, term.rows) + 2;
+            for (p.total() - count..p.total()) |i| {
+                if (i > p.total() - count) {
+                    term.carriageReturn();
+                    try term.index();
+                }
+                try p.writeRow(term, i);
+            }
+            p.park(term);
+            if (sync) {
+                term.modes.set(.synchronized_output, false);
+                term.programSyncUpdate(false);
+            }
+            term.programOutputEnd();
+        }
+    };
+    try painted.in(&t, program, true);
+    try testing.expect(!t.programDrewGrid());
+    try testing.expect(t.programRepaintAnswer().from_top);
+
+    // Without synchronized output the rows that scroll are plain output.
+    var plain = try init(testing.io, alloc, .{ .cols = 20, .rows = 12 });
+    defer plain.deinit(alloc);
+    plain.flags.resize_anchors_frame_bottom = true;
+    try program.draw(&plain);
+    try plain.resize(alloc, .{ .cols = 20, .rows = 11 });
+    try painted.in(&plain, program, false);
+    try testing.expect(!plain.programRepaintAnswer().from_top);
+}
+
+test "Terminal: output that scrolls the screen ends the column rule of a frame drawn below the cursor" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{ .cols = 20, .rows = 12 });
+    defer t.deinit(alloc);
+    const program: TestRuledFrameProgram = .{ .lines = 30 };
+    try testRuledFrameAnswered(&t, program);
+    try t.resize(alloc, .{ .cols = 20, .rows = 12 });
+    try program.repaint(&t);
+    try testing.expect(t.flags.program_repaints_from_top);
+
+    // The program ended, in a shell with no prompt marks. A command prints
+    // rows that scroll the screen, then a tool leaves text below the cursor.
+    t.setCursorPos(t.rows, 1);
+    try t.printString("output\n--------------------\nmore output\ntext below");
+    t.cursorUp(1);
+    try testing.expect(!t.flags.program_repaints_from_top);
+    const rule_cells = try TestRuledFrameProgram.ruleCells(&t);
+
+    // Nothing repaints these rows: a narrower width cuts none of them.
+    try t.resize(alloc, .{ .cols = 16, .rows = 12 });
+    try testing.expect(!t.flags.program_repaints_from_top);
+    try testing.expectEqual(rule_cells, try TestRuledFrameProgram.ruleCells(&t));
+}
+
+test "Terminal: a full reset ends the column rule of a frame drawn below the cursor" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{ .cols = 20, .rows = 12 });
+    defer t.deinit(alloc);
+    const program: TestRuledFrameProgram = .{ .lines = 30 };
+    try testRuledFrameAnswered(&t, program);
+
+    t.fullReset();
+    t.flags.resize_anchors_frame_bottom = true;
+    try testing.expect(!t.programRepaintAnswer().from_top);
+    try t.resize(alloc, .{ .cols = 16, .rows = 11 });
+    try testing.expect(!t.flags.program_repaints_from_top);
+}
+
+test "Terminal: fewer columns and more rows in one resize rewrap a frame drawn below the cursor" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{ .cols = 20, .rows = 12 });
+    defer t.deinit(alloc);
+    const program: TestRuledFrameProgram = .{ .lines = 30 };
+    try testRuledFrameAnswered(&t, program);
+    const rule_cells = try TestRuledFrameProgram.ruleCells(&t);
+
+    // More rows bring rows back out of scrollback before the columns
+    // change. A program that repaints only a region would leave their cut
+    // for good, so no row is cut.
+    try t.resize(alloc, .{ .cols = 16, .rows = 14 });
+    try testing.expect(t.flags.program_repaints_from_top);
     try testing.expectEqual(rule_cells, try TestRuledFrameProgram.ruleCells(&t));
 }

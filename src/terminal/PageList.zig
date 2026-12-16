@@ -1911,11 +1911,13 @@ const ReflowCursor = struct {
         var cols_len = src_page.size.cols;
         if (keep) {
             // Cut at the new width. A wide character whose second cell is
-            // past the cut goes as a whole.
+            // past the cut goes as a whole. Not at one column: writeCell
+            // makes a wide character an empty cell there, and a row that
+            // kept no cell would not move its pins.
             const dst_cols = self.page.size.cols;
             if (cols_len > dst_cols) {
                 cols_len = dst_cols;
-                if (cells[cols_len - 1].wide == .wide) cols_len -= 1;
+                if (cols_len > 1 and cells[cols_len - 1].wide == .wide) cols_len -= 1;
             }
         }
         // The most cells a kept row may write; a pin past them moves in.
@@ -23760,4 +23762,54 @@ test "PageList resize reflow less cols keeps a frame under the cursor with a bla
     for ([_]u21{ 'D', 'E', 'F' }, 0..) |letter, y| {
         try testing.expectEqual(letter, testFrameColsLetter(&s, @intCast(y)));
     }
+}
+
+test "PageList resize reflow to one column moves the pins of a frame under the cursor that starts with a wide character" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    // Rows A, B, C are history; D, E, F, G are the active area. Row D
+    // starts with a wide character and holds a pin of its own.
+    var s = try testFrameColsInit(alloc, 6, 4, 3);
+    defer s.deinit();
+    {
+        const page = s.pages.first.?.page();
+        page.getRowAndCell(0, 3).cell.* = .{
+            .content_tag = .codepoint,
+            .content = .{ .codepoint = .{ .data = 0x1F600 } },
+            .wide = .wide,
+        };
+        page.getRowAndCell(1, 3).cell.* = .{
+            .content_tag = .codepoint,
+            .content = .{ .codepoint = .{ .data = 0 } },
+            .wide = .spacer_tail,
+        };
+    }
+    const top = try s.trackPin(s.pin(.{ .active = .{ .x = 3, .y = 0 } }).?);
+    defer s.untrackPin(top);
+    const p = try s.trackPin(s.pin(.{ .active = .{ .x = 0, .y = 1 } }).?);
+    defer s.untrackPin(p);
+
+    try s.resize(.{
+        .cols = 1,
+        .reflow = true,
+        .cursor = .{ .x = 0, .y = 1, .pin = p },
+        .anchor_frame_bottom = true,
+        .frame_repaints = true,
+    });
+
+    // The frame's rows are the active area still, one cell each, and both
+    // pins are on their rows in the new pages.
+    try testing.expectEqual(@as(usize, 1), s.cols);
+    for ([_]u21{ 'E', 'F', 'G' }, 1..) |letter, y| {
+        try testing.expectEqual(letter, testFrameColsLetter(&s, @intCast(y)));
+    }
+    try testing.expectEqual(point.Point{ .active = .{
+        .x = 0,
+        .y = 0,
+    } }, s.pointFromPin(.active, top.*).?);
+    try testing.expectEqual(point.Point{ .active = .{
+        .x = 0,
+        .y = 1,
+    } }, s.pointFromPin(.active, p.*).?);
 }
