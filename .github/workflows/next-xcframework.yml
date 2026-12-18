@@ -129,6 +129,14 @@ jobs:
             -Dtest-filter="cell bg alpha: " \
             -Dtest-filter="Terminal: overwriting a wrapped wide char" \
             -Dtest-filter="Terminal: print wide char" \
+            -Dtest-filter="shape arabic" \
+            -Dtest-filter="shape hebrew RTL" \
+            -Dtest-filter="shape LTR neutral RTL splits" \
+            -Dtest-filter="shape LTR then RTL splits" \
+            -Dtest-filter="shape digits between RTL" \
+            -Dtest-filter="shape Bengali sentence" \
+            -Dtest-filter="run iterator preserves sprite font inside text" \
+            -Dtest-filter="shape CJK punctuation preserves resolved fonts" \
             --summary all
           # libghostty-vt patches (VT replay formatter, terminal and Kitty
           # graphics C API). These live in the lib-vt test modules.

@@ -75,6 +75,13 @@
             .url = "https://deps.files.ghostty.org/uucode-1fb73433bba5d93366c57f23ff2e9d7939746500.tar.gz",
             .hash = "uucode-0.2.0-ZZjBPm6FVgBcY-79AHV8ckQj86z0JwOyVyj89VeZrEiv",
         },
+        .itijah = .{
+            // manaflow-ai/itijah main plus its Zig 0.17 build port, from
+            // ahmedalrifai/itijah zig-0.17 until manaflow-ai/itijah has it.
+            .url = "https://github.com/ahmedalrifai/itijah/archive/f1bbced69664776238d9d0f154dfe8ba00cc413c.tar.gz",
+            .hash = "itijah-0.2.1-keFZYdq2AwCjZBWnwxve5yTvpBynijt_6qHqfR6cL48P",
+            .lazy = true,
+        },
         .zig_wayland = .{
             // codeberg ifreund/zig-wayland
             .url = "https://deps.files.ghostty.org/zig_wayland-27dda01712ddf3cb46ebd93380d88b01a7c828f8.tar.gz",
